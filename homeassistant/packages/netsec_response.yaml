@@ -1,0 +1,92 @@
+# netsec-defender: what your house does about a network alert.
+#
+# This file is yours. install.sh puts it in <config>/packages/ once and never replaces it.
+# The automations in netsec_defender.yaml decide WHETHER an event deserves attention and
+# how much; the script below decides WHAT happens. Add a phone, lights or a spoken message.
+
+script:
+  netsec_alert_response:
+    alias: 'Network: alert response'
+    description: >-
+      What happens when the alert automations decide an event deserves attention. They call
+      this script with a tier: low (severity 4 to 6), medium (7 to 8), high (9, or a honeypot
+      hit) or urgent (10). Out of the box, high and urgent put a notification in Home
+      Assistant and low and medium write a line in the logbook. Change it to suit your house.
+    icon: mdi:shield-alert
+    mode: queued
+    max: 10
+    max_exceeded: silent
+    fields:
+      kind:
+        name: Kind
+        description: threat or honeypot
+        required: true
+        default: threat
+        selector:
+          select:
+            options:
+              - threat
+              - honeypot
+      tier:
+        name: Tier
+        description: low = severity 4 to 6, medium = 7 to 8, high = 9 or a honeypot hit, urgent = 10
+        required: true
+        default: low
+        selector:
+          select:
+            options:
+              - low
+              - medium
+              - high
+              - urgent
+      title:
+        name: Title
+        selector:
+          text:
+      message:
+        name: Message
+        selector:
+          text:
+            multiline: true
+      score:
+        name: Score
+        description: UniFi's severity score, 0 to 10 (threats only)
+        selector:
+          number:
+            min: 0
+            max: 10
+            mode: box
+    sequence:
+      - choose:
+          - alias: 'High and urgent: a notification in Home Assistant'
+            conditions:
+              - condition: template
+                value_template: "{{ tier in ['high', 'urgent'] }}"
+            sequence:
+              - action: persistent_notification.create
+                data:
+                  notification_id: "netsec_alert_{{ kind | default('threat') }}"
+                  title: "{{ title | default('Network security alert') }}"
+                  message: "{{ message | default('') }}"
+              # A phone, for example:
+              # - action: notify.mobile_app_your_phone
+              #   data:
+              #     title: "{{ title }}"
+              #     message: "{{ message }}"
+              #     data:
+              #       tag: "netsec_{{ kind }}"
+              #       priority: high
+              #       ttl: 0
+              #   continue_on_error: true
+              # Lights, with the example script in homeassistant/examples/alert_lights.yaml:
+              # - action: script.netsec_alert_lights
+              #   data:
+              #     tier: "{{ 'all' if tier == 'urgent' else 'red' }}"
+              #     message: "{{ message }}"
+              #   continue_on_error: true
+        default:
+          - alias: 'Low and medium: a line in the logbook'
+            action: logbook.log
+            data:
+              name: Network security
+              message: "{{ title | default('Network alert') }}: {{ message | default('') }}"

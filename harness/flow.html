@@ -1,0 +1,72 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flow card test page</title>
+<style>
+  html, body { margin: 0; background: #111; height: 100%; }
+  #bar { position: fixed; z-index: 99; right: 6px; top: 4px; display: flex; gap: 4px; font: 11px system-ui; }
+  #bar button { background: #222; color: #ddd; border: 1px solid #444; border-radius: 3px; padding: 2px 6px; cursor: pointer; }
+</style>
+</head>
+<body style="--header-height: 0px">
+<div id="bar"><button id="b-alert">add alert</button><button id="b-detail">detail on/off</button><button id="b-tick">new figures</button></div>
+<script type="module">
+  // Test page only. flows.json has the shape of sensor.network_flows; make-sample.mjs writes it
+  // and every value in it is invented. The alerts are made up too.
+  // Questions go to /veins on the server this page came from; a test server may answer them
+  // from a flow database. When nothing answers, or with ?sensor in the
+  // address, the card runs from the sensor alone, as it does before Home Assistant has the
+  // shell command.
+  await import('/dist/netsec-flow.js');
+  const flows = await (await fetch('/harness/flows.json')).json();
+  const iso = ms => new Date(ms).toISOString().replace(/\.\d+Z$/, '+00:00');
+  const fshift = Math.floor(Date.now() / 1000) - 60 - flows.summary.updated;      // shift the sample so it ends "now"
+  flows.summary.updated += fshift;
+  for (const r of flows.recent || []) r.t += fshift;
+  let alerts = [
+    { t: iso(Date.now() - 50 * 60000), k: 'threat', lvl: 'high', sig: 'ET SCAN Suspicious inbound to MSSQL port 1433', dev: 'nas', lip: '192.168.1.10', rip: '203.0.113.66', cc: 'CA', dir: 'incoming', act: 'alert' },
+    { t: iso(Date.now() - 4 * 3600000), k: 'login', lvl: '', sig: 'Login attempt failed', dev: '', lip: '', rip: '192.168.1.21', cc: '', dir: 'incoming', act: '' },
+  ];
+  const qs = new URLSearchParams(location.search);
+  // ?clean is for screenshots. It hides the test buttons and shows every time as if "now" were
+  // noon UTC on 1 January, in one fixed style, so a picture says nothing about the clock or
+  // the settings of the computer it was taken on.
+  if (qs.has('clean')) {
+    document.getElementById('bar').style.display = 'none';
+    const pretend = Date.UTC(2026, 0, 1, 12, 0, 0) - Date.now();
+    for (const m of ['toLocaleTimeString', 'toLocaleDateString', 'toLocaleString']) {
+      const real = Date.prototype[m];
+      Date.prototype[m] = function (locales, options) { return real.call(new Date(this.getTime() + pretend), 'en-GB', { ...options, timeZone: 'UTC' }); };
+    }
+    Date.prototype.toDateString = function () { return new Date(this.getTime() + pretend).toISOString().slice(0, 10); };
+  }
+  let detail = !new URLSearchParams(location.search).has('sensor');
+  const states = {};
+  const set = (id, state, attributes) => { states[id] = { entity_id: id, state: String(state), attributes, last_updated: new Date().toISOString() }; };
+  const connection = {
+    async sendMessagePromise(msg) {
+      const d = msg.service_data;
+      const q = new URLSearchParams({ span: d.span, inside: d.inside, outside: d.outside, opts: d.opts || '' });
+      const r = await fetch('/veins?' + q);
+      if (!r.ok) throw new Error('test server: ' + r.status);
+      return { response: await r.json() };
+    },
+  };
+  const hass = () => ({ states: { ...states }, services: detail ? { shell_command: { netsec_veins: {} } } : {}, connection });
+  const card = document.createElement('netsec-flow-card');
+  const cfg = {};
+  for (const [k, v] of new URLSearchParams(location.search)) if (['span', 'max_fps'].includes(k)) cfg[k] = Number(v);
+  card.setConfig(cfg);
+  const push = () => { set('sensor.network_flows', flows.state, { ...flows }); set('sensor.netsec_events', alerts[0]?.t || '', { events: alerts }); card.hass = hass(); };
+  set('sensor.network_flows', flows.state, { ...flows }); set('sensor.netsec_events', alerts[0]?.t || '', { events: alerts });
+  card.hass = hass();
+  document.body.appendChild(card);
+  window.card = card; window.testHass = hass;
+  document.getElementById('b-alert').onclick = () => { alerts = [{ t: iso(Date.now()), k: 'honeypot', lvl: 'high', sig: 'Honeypot', dev: 'Camera - Front', lip: '192.168.30.10', rip: '', cc: '', dir: '', act: '' }, ...alerts]; push(); };
+  document.getElementById('b-detail').onclick = () => { detail = !detail; push(); };
+  document.getElementById('b-tick').onclick = () => { flows.summary.updated = Math.floor(Date.now() / 1000); push(); };
+</script>
+</body>
+</html>

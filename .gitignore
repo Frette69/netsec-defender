@@ -1,0 +1,12 @@
+node_modules/
+# the installer makes each compressed copy from the file it installs
+dist/*.gz
+# the listener's record, when it is run from this folder
+listener-dist/data/
+listener/data/
+# copies the installer keeps, and local leftovers
+*.bak-*
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

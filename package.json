@@ -1,0 +1,22 @@
+{
+  "name": "netsec-defender",
+  "description": "A Home Assistant dashboard for a UniFi gateway: the firewall as a 3D shield, the network as a bloodstream.",
+  "license": "MIT",
+  "private": true,
+  "version": "1.6.1",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "build:listener": "esbuild listener/listener.mjs --bundle --platform=node --format=cjs --target=node20 --minify --legal-comments=eof --outfile=listener-dist/listener.cjs"
+  },
+  "dependencies": {
+    "three": "^0.187.0",
+    "@fontsource/orbitron": "^5.0.0",
+    "@fontsource/rajdhani": "^5.0.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "@gltf-transform/cli": "^4.0.0",
+    "ws": "^8.23.3"
+  }
+}

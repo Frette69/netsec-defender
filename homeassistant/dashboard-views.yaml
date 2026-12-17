@@ -1,0 +1,30 @@
+# The two tabs. In a dashboard: Edit > three dots > Raw configuration editor, and paste these
+# under "views:". Both cards must be added as dashboard resources first (docs/INSTALL.md).
+# Keep the dashboard for administrators only: it shows what every device on your network does.
+
+- title: Defender
+  path: defender
+  icon: mdi:meteor
+  type: panel
+  cards:
+    - type: custom:netsec-defender-card
+      edge: sensor.network_edge
+      events: sensor.netsec_events
+      flows: sensor.network_flows
+      # live: ws://192.168.1.10:5515/live   # only when the listener runs on another machine than Home Assistant
+      # live: false                         # never open a live connection: run from the sensors alone
+      # labels: false                       # hide the FIREWALL and VPN name tags
+      # max_fps: 30                         # cap the frame rate
+      # lite: true                          # no glow and a lower resolution, for slow devices
+
+- title: Flow
+  path: flow
+  icon: mdi:swap-horizontal-bold
+  type: panel
+  cards:
+    - type: custom:netsec-flow-card
+      entity: sensor.network_flows
+      events: sensor.netsec_events
+      # ha_device: homeserver   # the device Home Assistant runs on, as UniFi names it: failed sign-ins are pinned to it
+      # span: 1                 # open on the last hour instead of the last 24
+      # max_fps: 30

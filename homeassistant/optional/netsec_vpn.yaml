@@ -1,0 +1,35 @@
+# netsec-defender, optional: the VPN tunnel on the Defender tab.
+#
+# For a qBittorrent that sends all its traffic through its own VPN tunnel (the usual
+# "qBittorrent with VPN" container). netsec_vpn.py asks qBittorrent every 30 seconds how fast
+# it is moving data and under which address the world sees it, and the Defender tab draws
+# that as a sealed tunnel beside the firewall portal. It turns red and says LEAK if that
+# address is ever one of your home's own.
+#
+# To use it: put qBittorrent's address in the command below (EDIT), copy this file to
+# <config>/packages/netsec_vpn.yaml and restart Home Assistant. Or let the installer do it:
+#
+#     ./install.sh /path/to/config --vpn http://192.168.1.10:8080
+#
+# qBittorrent must answer /api/v2/transfer/info without a login from Home Assistant's address:
+# in its settings, Web UI > "Bypass authentication for clients in whitelisted IP subnets",
+# with Home Assistant's address in the list. The script only reads speeds and the outside
+# address: no torrent names, no settings. It refuses any address that is not plain http on
+# a home network, and never follows a redirect.
+
+command_line:
+  - sensor:
+      name: Network VPN
+      unique_id: netsec_vpn
+      command: python3 /config/netsec_vpn.py http://192.168.1.10:8080 qBittorrent   # EDIT: address, and the name shown
+      scan_interval: 30
+      command_timeout: 10
+      icon: mdi:tunnel
+      value_template: "{{ value_json.state }}"
+      json_attributes: [name, status, dl, ul, dl_total, ul_total, exit, cc, leak, checked, why, v]
+
+# The reading changes every 30 seconds; its history is of no use.
+recorder:
+  exclude:
+    entities:
+      - sensor.network_vpn

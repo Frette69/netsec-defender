@@ -1,0 +1,130 @@
+# An example response for the alerts: flash lights in a colour that matches the severity, then
+# put every light back as it was, and speak the message for the most serious tier.
+#
+# To use it: replace the three example lights, the speech engine and the speaker with your own,
+# copy this file to <config>/packages/, restart Home Assistant, and call the script from
+# script.netsec_alert_response (packages/netsec_response.yaml shows where).
+# Tiers: green, blue, red (the lights in alert_lights) and all (every light, plus speech).
+
+script:
+  netsec_alert_lights:
+    alias: 'Network: flash lights by severity (example)'
+    description: 'An example response: shows how serious a network security event is with the lights, then
+      puts every light back exactly as it was. Tier green, blue or red flashes the lights listed in alert_lights
+      three times in that colour, about 6 seconds in all. Tier all flashes every light in the house red
+      for about 20 seconds (white-only lights blink on and off) and speaks the message twice. Lights that
+      are unavailable are skipped. Runs are queued so a second alert waits for the first to finish, which
+      keeps the restore snapshot from being taken mid-flash. Replace the three example lights, the speech
+      engine and the speaker with your own.'
+    icon: mdi:alarm-light
+    mode: queued
+    max: 3
+    max_exceeded: silent
+    fields:
+      tier:
+        name: Tier
+        description: green = severity 4 to 6, blue = 7 to 8, red = 9, all = 10 (whole house plus announcement)
+        required: true
+        default: green
+        selector:
+          select:
+            options:
+            - green
+            - blue
+            - red
+            - all
+      message:
+        name: Announcement
+        description: Spoken twice on your speakers. Used by tier all only.
+        required: false
+        default: Urgent network security alert. Severity ten threat detected. Details are on your phone.
+        selector:
+          text: null
+    sequence:
+    - variables:
+        alert_lights:
+        - light.example_lamp_1
+        - light.example_lamp_2
+        - light.example_lamp_3
+        house_lights: '{{ states.light | rejectattr(''attributes.entity_id'', ''defined'') | map(attribute=''entity_id'')
+          | list }}'
+        lights: '{{ expand(house_lights if tier == ''all'' else alert_lights) | rejectattr(''state'', ''in'',
+          [''unavailable'', ''unknown'']) | map(attribute=''entity_id'') | list }}'
+        rgb: '{{ {''green'': [0, 255, 0], ''blue'': [0, 0, 255], ''red'': [255, 0, 0], ''all'': [255, 0,
+          0]}[tier] }}'
+        cycles: '{{ 10 if tier == ''all'' else 3 }}'
+      alias: Pick the lights, the colour and the number of flashes
+      # house_lights is every light entity that is not a group (groups carry an entity_id attribute
+      # listing their members), so new lights join automatically. alert_lights is the fixed list for
+      # the three smaller tiers. Unavailable lights are dropped so a dead bulb never errors the run.
+    - action: scene.create
+      data:
+        scene_id: netsec_alert_restore
+        snapshot_entities: '{{ lights }}'
+      alias: Remember how every light is right now
+      # Snapshot scene, restored at the end. Lights that were off go back to off.
+    - parallel:
+      - sequence:
+        - repeat:
+            count: '{{ cycles }}'
+            sequence:
+            - action: light.turn_on
+              target:
+                entity_id: '{{ lights }}'
+              data:
+                rgb_color: '{{ rgb }}'
+                brightness: 255
+                transition: 0
+              continue_on_error: true
+              # Home Assistant drops rgb_color and transition for lights that cannot do them, so
+              # white-only lights simply turn on at full brightness.
+            - delay:
+                seconds: 1
+            - action: light.turn_off
+              target:
+                entity_id: '{{ lights }}'
+              data:
+                transition: 0
+              continue_on_error: true
+            - delay:
+                seconds: 1
+          alias: 'Flash: 1 second on, 1 second off'
+      - sequence:
+        - if:
+          - condition: template
+            value_template: '{{ tier == ''all'' }}'
+            # tier is a script field, so a template is the only way to test it.
+          then:
+          - action: tts.speak
+            target:
+              entity_id: tts.your_speech_engine
+            data:
+              media_player_entity_id: media_player.your_speakers
+              message: '{{ message }}'
+              cache: true
+            continue_on_error: true
+          - delay:
+              seconds: 9
+          - action: tts.speak
+            target:
+              entity_id: tts.your_speech_engine
+            data:
+              media_player_entity_id: media_player.your_speakers
+              message: '{{ message }}'
+              cache: true
+            continue_on_error: true
+            alias: Say it a second time
+        alias: Announce, tier all only
+      alias: Flash and announce at the same time
+    - action: scene.turn_on
+      target:
+        entity_id: scene.netsec_alert_restore
+      data:
+        transition: 1
+      alias: Put every light back the way it was
+    - delay:
+        seconds: 3
+      alias: Let the lights report back before the next queued run snapshots them
+      # Some lights report their restored state about a second after the command. In testing, a queued
+      # run snapshotted inside that second, captured three lights as off and restored them to off.
+      # This settle time closes that gap.

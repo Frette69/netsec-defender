@@ -1,0 +1,152 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Defender card test harness</title>
+<style>
+  html, body { margin: 0; background: #111; height: 100%; }
+  #bar { position: fixed; z-index: 99; left: 50%; bottom: 4px; transform: translateX(-50%); display: flex; gap: 4px; font: 11px system-ui; flex-wrap: wrap; justify-content: center; max-width: 98vw; }
+  #bar button { background: #222; color: #ddd; border: 1px solid #444; border-radius: 3px; padding: 2px 6px; cursor: pointer; }
+</style>
+</head>
+<body style="--header-height: 0px">
+<div id="bar">
+  <button data-sev="very high">very high</button><button data-sev="high">high</button><button data-sev="medium">medium</button>
+  <button data-sev="low">low</button><button data-sev="unknown">no details</button><button data-sev="honeypot">honeypot</button><button data-sev="login">login</button>
+  <button data-sev="out">outgoing</button><button data-sev="reply">server 403 reply</button><button data-sev="tester">tester</button>
+  <button data-sev="region">region block</button><button data-sev="counter">sensor total +40</button><button data-sev="sample">sensor sample</button>
+  <button data-vpn="up">vpn up</button><button data-vpn="busy">vpn busy</button><button data-vpn="idle">vpn idle</button><button data-vpn="down">vpn down</button>
+  <button data-vpn="leak">vpn leak</button><button data-vpn="off">vpn no answer</button><button data-vpn="stale">vpn stale</button><button data-vpn="none">no vpn sensor</button>
+  <button data-vpn="knock">vpn knock</button><button data-vpn="link">vpn link</button><button data-vpn="nodoor">no vpn door</button>
+  <button data-vpn="stray">vpn server blocked</button>
+</div>
+<script type="module">
+  // Test page only. edge.json has the shape of sensor.network_edge and flows.json the shape of
+  // sensor.network_flows. Both are written by make-sample.mjs and every value in them is invented:
+  // a made-up house, with documentation addresses (192.0.2.x / 198.51.100.x / 203.0.113.x) outside
+  // it. The alerts below are made up too, to exercise every severity.
+  //   ?noreplay                         skip the replay of the last hour
+  //   ?novpn                            start without the VPN sensor and without a VPN door
+  //   ?live=ws://127.0.0.1:5598/live    connect to a test listener (see README)
+  await import('/dist/netsec-defender.js');
+  const edge = await (await fetch('/harness/edge.json')).json();
+  const flows = await (await fetch('/harness/flows.json')).json();
+  // Shift the sample feed so it ends "now".
+  const nowS = () => Math.floor(Date.now() / 1000);
+  const shift = nowS() - edge.updated;
+  edge.updated += shift;
+  if (edge.since) edge.since += shift;
+  edge.flow_updated = edge.updated - 60;          // the traffic-log half, a minute old as it normally is
+  for (const e of [...(edge.events || []), ...(edge.recent || [])]) e.t += shift;
+  for (const r of edge.wanted || []) r.last += shift;
+  const fshift = nowS() - 60 - flows.summary.updated;
+  flows.summary.updated += fshift;
+  for (const r of flows.recent || []) r.t += fshift;
+  const iso = ms => new Date(ms).toISOString().replace(/\.\d+Z$/, '+00:00');
+  let alerts = [
+    { t: iso(Date.now() - 20 * 60000), k: 'threat', lvl: 'high', sig: 'ET SCAN Suspicious inbound to MSSQL port 1433', dev: 'nas', lip: '192.168.1.10', rip: '203.0.113.66', cc: 'ZZ', dir: 'incoming', act: 'alert', sc: 7 },
+    { t: iso(Date.now() - 8 * 60000), k: 'threat', lvl: 'medium', sig: 'ET DROP Dshield Block Listed Source', dev: 'nas', lip: '192.168.1.10', rip: '198.51.100.23', cc: 'ZZ', dir: 'incoming', act: 'alert', sc: 5 },
+  ];
+  let total = edge.cum?.b ?? 0;
+  let stamp = 0;
+  const st = (attributes, state) => ({ state: state ?? iso(Date.now()), attributes, last_updated: new Date(Date.now() + (stamp += 1)).toISOString() });
+  const states = {};
+  const set = (id, attributes, state) => { states[id] = st(attributes, state); };
+  const push = () => { card.hass = { states: { ...states } }; };
+  set('sensor.network_edge', { ...edge }, iso(edge.updated * 1000));
+  set('sensor.network_edge_blocked', { ok: true, down: false, blocked_1h: edge.stats?.blocked_1h }, String(total));
+  set('sensor.netsec_events', { events: [...alerts] }, alerts[0]?.t);
+  set('sensor.network_flows', { ...flows }, String(flows.state));
+  // The VPN: a made-up reading of netsec_vpn.py's sensor, and the gateway's own VPN door in the edge feed.
+  const qs = new URLSearchParams(location.search);
+  const door = { servers: [{ name: 'Home-VPN', type: 'WireGuard', port: 51820, users: 3 }], active: 0, knocks: 3, links: 0, sources: 2, last: nowS() - 900,
+    top: [{ ip: '203.0.113.9', cc: 'ZZ', n: 2, c: 0 }, { ip: '198.51.100.9', cc: 'ZZ', n: 1, c: 0 }] };
+  const vpnNow = (over = {}) => ({ name: 'qBittorrent', status: 'firewalled', dl: 1.8e6, ul: 9.5e4, dl_total: 3.2e9, ul_total: 5.1e8, exit: '203.0.113.200', cc: 'NL', leak: false, checked: nowS(), why: '', v: 1, ...over });
+  if (!qs.has('novpn')) {
+    edge.vpn = door;
+    set('sensor.network_edge', { ...edge }, iso(edge.updated * 1000));
+    set('sensor.network_vpn', vpnNow(), 'up');
+  }
+  const card = document.createElement('netsec-defender-card');
+  // ?clean is for screenshots. It hides the test buttons and shows every time as if "now" were
+  // noon UTC on 1 January, in one fixed style, so a picture says nothing about the clock or
+  // the settings of the computer it was taken on.
+  if (qs.has('clean')) {
+    document.getElementById('bar').style.display = 'none';
+    const pretend = Date.UTC(2026, 0, 1, 12, 0, 0) - Date.now();
+    for (const m of ['toLocaleTimeString', 'toLocaleDateString', 'toLocaleString']) {
+      const real = Date.prototype[m];
+      Date.prototype[m] = function (locales, options) { return real.call(new Date(this.getTime() + pretend), 'en-GB', { ...options, timeZone: 'UTC' }); };
+    }
+    Date.prototype.toDateString = function () { return new Date(this.getTime() + pretend).toISOString().slice(0, 10); };
+  }
+  // ?full forces full quality on a computer without a graphics card
+  card.setConfig({ ...(qs.has('noreplay') ? { replay_minutes: 0 } : {}), ...(qs.has('full') ? { lite: false, max_fps: 30 } : {}), live: qs.get('live') || false });
+  push();
+  document.body.appendChild(card);
+  window.card = card;
+  let n = 0;
+  document.getElementById('bar').addEventListener('click', e => {
+    const v = e.target.dataset.vpn;
+    if (v) {
+      n += 1;
+      const bump = () => { edge.updated = nowS(); set('sensor.network_edge', { ...edge }, iso(edge.updated * 1000)); };
+      if (v === 'up') set('sensor.network_vpn', vpnNow(), 'up');
+      else if (v === 'busy') set('sensor.network_vpn', vpnNow({ dl: 2.4e7, ul: 6e6, status: 'connected' }), 'up');
+      else if (v === 'idle') set('sensor.network_vpn', vpnNow({ dl: 0, ul: 0 }), 'up');
+      else if (v === 'down') set('sensor.network_vpn', vpnNow({ dl: 0, ul: 0, status: 'disconnected', leak: null, exit: '', cc: '', why: 'qBittorrent has not learned its outside address yet' }), 'down');
+      else if (v === 'leak') set('sensor.network_vpn', vpnNow({ exit: '198.51.100.1', cc: '', leak: true, status: 'connected' }), 'leak');
+      else if (v === 'off') set('sensor.network_vpn', vpnNow({ dl: 0, ul: 0, status: '', exit: '', cc: '', leak: null, why: 'qBittorrent does not answer' }), 'off');
+      else if (v === 'stale') set('sensor.network_vpn', vpnNow({ checked: nowS() - 600 }), 'up');
+      else if (v === 'none') delete states['sensor.network_vpn'];
+      else if (v === 'nodoor') { delete edge.vpn; bump(); }
+      else if (v === 'stray') {       // the VPN server's own address among the blocked: the top of the wanted list and two fresh events
+        const ip = states['sensor.network_vpn']?.attributes?.exit || '203.0.113.200';
+        edge.wanted = [{ ip, cc: 'NL', n: 640, last: nowS() - 5, by: 'fw' }, ...(edge.wanted || []).filter(r => r.ip !== ip)];
+        edge.recent = [{ t: nowS() - 4, ip, p: 47611, pr: 'UDP', a: 'b', n: 640 }, { t: nowS() - 2, ip, p: 47611, pr: 'UDP', a: 'b', n: 640, k: 6, np: 1 }, ...(edge.recent || [])];
+        bump();
+      }
+      else {            // a packet at the home VPN's port, as the traffic log reports it: a knock ('k') or an answered connection ('c')
+        const kind = v === 'link' ? 'c' : 'k';
+        edge.vpn = edge.vpn || door;
+        if (kind === 'k') edge.vpn.knocks += 1; else { edge.vpn.links += 1; edge.vpn.active = 1; }
+        edge.events = [{ t: nowS() - 15, ip: `203.0.113.${(n * 53) % 250 + 1}`, cc: 'ZZ', p: 51820, pr: 'UDP', a: 'a', v: kind, to: 'Home-VPN', n: 1 }, ...(edge.events || [])];
+        bump();
+      }
+      push();
+      return;
+    }
+    const s = e.target.dataset.sev;
+    if (!s) return;
+    n += 1;
+    const ip = `203.0.113.${(n * 37) % 250 + 1}`;
+    if (s === 'region') {
+      edge.updated = nowS();
+      edge.events = [{ t: nowS() - 20, ip: '198.51.100.77', cc: 'ZZ', p: 65000 + n, pr: 'TCP', a: 'b', n: 30, pol: 'Region Blocking' }, ...(edge.events || [])];
+      set('sensor.network_edge', { ...edge }, iso(edge.updated * 1000));
+    } else if (s === 'counter') {
+      total += 40;
+      set('sensor.network_edge_blocked', { ok: true, down: false }, String(total));
+    } else if (s === 'sample') {
+      edge.updated = nowS();
+      const add = [0, 1, 2, 3, 4].map(i => ({ t: nowS() - 50 + i * 10, ip: `198.51.100.${(n * 7 + i) % 250}`, p: [22, 23, 445, 3389, 8080][i], pr: 'TCP', a: 'b', n: 1 }));
+      add.push({ t: nowS() - 5, ip: '198.51.100.200', p: 17777, pr: 'UDP', a: 'b', n: 102, k: 102, np: 98 });
+      edge.recent = [...add.reverse(), ...(edge.recent || [])];
+      set('sensor.network_edge', { ...edge }, iso(edge.updated * 1000));
+    } else {
+      const a = { t: iso(Date.now()), k: 'threat', lvl: s, sig: `ET EXPLOIT test signature (${s})`, dev: 'nas', lip: '192.168.1.10', rip: ip, cc: 'ZZ', dir: 'incoming', act: 'alert', sc: 8 };
+      if (s === 'unknown') Object.assign(a, { sig: 'UniFi sent an alert with no details. See the UniFi log.', dev: 'Unknown device', lip: '', rip: '', cc: '', dir: '', act: '' });
+      if (s === 'honeypot') Object.assign(a, { k: 'honeypot', lvl: 'honeypot', dev: 'Unknown phone', lip: '192.168.1.45', rip: '' });
+      if (s === 'login') Object.assign(a, { k: 'login', lvl: 'login', dev: 'Home Assistant', sig: 'Home Assistant login failed' });
+      if (s === 'out') Object.assign(a, { lvl: 'very high', dir: 'outgoing', dev: 'desktop-1', lip: '192.168.1.20', sp: '51000', dp: '443' });
+      if (s === 'reply') Object.assign(a, { lvl: 'high', dir: 'outgoing', sig: 'GPL WEB_SERVER 403 Forbidden', pol: 'Web Infrastructure Servers', sp: '8443', dp: '50123', act: 'allowed' });
+      if (s === 'tester') Object.assign(a, { lvl: 'high', tester: 'Test box', lip: '192.168.1.47' });
+      alerts = [a, ...alerts].slice(0, 40);
+      set('sensor.netsec_events', { events: [...alerts] }, alerts[0]?.t);
+    }
+    push();
+  });
+</script>
+</body>
+</html>

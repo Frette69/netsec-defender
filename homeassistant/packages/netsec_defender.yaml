@@ -1,0 +1,949 @@
+# ======================================================================================
+#  netsec-defender: the Home Assistant side of the Defender and Flow tabs, in one package
+# ======================================================================================
+#  Install: copy this file to <config>/packages/netsec_defender.yaml (install.sh does it)
+#  and make sure configuration.yaml loads packages:
+#
+#      homeassistant:
+#        packages: !include_dir_named packages
+#
+#  Needs the MQTT integration (the event list and the three totals are MQTT sensors) and
+#  these lines in secrets.yaml, which install.sh writes for you:
+#
+#      unifi_api_key:            an API key made on the gateway (docs/UNIFI.md)
+#      netsec_webhook_threat:    three long random words. Each one becomes the last part
+#      netsec_webhook_honeypot:  of a webhook address that UniFi calls, so treat them
+#      netsec_webhook_log:       like passwords.
+#
+#  Optional lines in secrets.yaml:
+#
+#      unifi_host: 192.168.1.1                      the gateway, when it is somewhere else
+#      netsec_listener: http://192.168.1.10:5515    the listener, when it runs on another
+#                                                   machine than Home Assistant
+#
+#  What your house DOES about an alert lives in its own file, netsec_response.yaml, which
+#  an update never overwrites. This file is replaced by every update (your old copy is
+#  kept beside it), so keep your changes here to the two lines marked EDIT.
+#  A change to this file takes a restart of Home Assistant (for the command_line sensors
+#  alone: Developer tools > YAML > Command line entities).
+# ======================================================================================
+
+command_line:
+  # Flow tab, and the traffic-log half of the Defender tab. Asks the gateway every five
+  # minutes for its traffic flows, devices, networks and port forwards.
+  - sensor:
+      name: Network flows
+      unique_id: netsec_flows
+      command: python3 /config/netsec_flows.py
+      scan_interval: 300
+      command_timeout: 90
+      unit_of_measurement: B
+      device_class: data_size
+      state_class: measurement
+      icon: mdi:swap-vertical-bold
+      value_template: "{{ value_json.state }}"
+      json_attributes: [summary, groups, devices, destinations, countries, inbound, recent]
+
+  # Defender tab: traffic arriving from the internet. netsec_edge.py merges the firewall log
+  # (kept by the netsec-edge listener) with the traffic log (written by netsec_flows.py).
+  - sensor:
+      name: Network edge
+      unique_id: netsec_edge
+      command: python3 /config/netsec_edge.py
+      scan_interval: 60
+      command_timeout: 15
+      device_class: timestamp
+      icon: mdi:meteor
+      value_template: "{{ value_json.updated | int | as_datetime }}"
+      json_attributes: [schema, flow_updated, minutes, hours, since, blind, live, cum, stats, wanted, ports, admitted, events, recent, vpn]
+
+  # The listener's running total of blocked connections, every minute. The Defender tab
+  # counts from this when it has no live connection (away from home).
+  - sensor:
+      name: Network edge blocked
+      unique_id: netsec_edge_blocked
+      command: python3 /config/netsec_edge.py --counter
+      scan_interval: 60
+      command_timeout: 10
+      unit_of_measurement: connections
+      state_class: total_increasing
+      icon: mdi:shield-check
+      value_template: "{{ value_json.state }}"
+      json_attributes: [let_in, blocked_1h, ips_1h, ok, down, rx_age, since, v]
+
+  # Details of recent UniFi security events, read from the gateway's own log. Refreshed on
+  # demand by the automations below, not by its own six-hour timer.
+  - sensor:
+      name: Network security lookup
+      unique_id: netsec_unifi_lookup
+      command: python3 /config/netsec_lookup.py
+      scan_interval: 21600
+      command_timeout: 60
+      device_class: timestamp
+      icon: mdi:shield-search
+      value_template: "{{ value_json.checked }}"
+      json_attributes: [minutes, events, more, skipped]
+
+# Flow tab. The tab asks one question at a time about the day's traffic ("this device,
+# towards that site, last hour") and gets the answer back from the script. The four values
+# are handed over as separate arguments, without a shell, and the script checks each one
+# against a fixed pattern. It only reads /config/.netsec_veins.db.
+shell_command:
+  netsec_veins: "python3 /config/netsec_veins.py v1 {{ span }} {{ inside }} {{ outside }} {{ opts }}"
+
+# These two sensors carry long lists that change every few minutes and their state is only
+# a time stamp, so recording them would only fill the database. If configuration.yaml
+# already has a recorder: block, Home Assistant merges this into it.
+recorder:
+  exclude:
+    entities:
+      - sensor.network_edge
+      - sensor.network_security_lookup
+
+# The record of the five newest alerts that were handled, so no event is shown twice.
+input_text:
+  netsec_alerts_handled:
+    name: Network alerts handled
+    icon: mdi:shield-check-outline
+    max: 255
+
+# While this runs, low and medium threat alerts are skipped.
+timer:
+  netsec_alert_cooldown:
+    name: Network alert cooldown
+    icon: mdi:timer-sand
+    duration: "00:02:00"
+
+script:
+  # The safety net. Started by 'Network: security event log' for every event it files.
+  netsec_threat_fallback:
+    alias: 'Network: raise a missed threat alert'
+    description: 'Safety net for ''Network: UniFi threat alert'' and ''Network: UniFi honeypot alert''.
+      UniFi reports every event twice: once to the alert and once to the event log, and sometimes only the
+      log gets it. ''Network: security event log'' starts this script for every event it files, including
+      the ones found only by checking the gateway''s own log. The script waits 15 seconds (UniFi''s two
+      reports normally arrive within a tenth of a second of each other), then reads input_text.netsec_alerts_handled.
+      If the alert automation already dealt with the same event (the same addresses or device, within two
+      minutes) it stops. If not, it fires the event netsec_threat_alert or netsec_honeypot_alert, which
+      makes that alert automation respond exactly as it would have: same severity rules, same cooldowns.
+      When the event is more than ten minutes old, the time it happened is added to the message. It does
+      nothing for logins, for an event whose details could not be found, or while the alert automation for
+      that kind of event is switched off. To see what it would do without raising anything, run it with
+      test on.'
+    icon: mdi:shield-sync-outline
+    mode: parallel
+    max: 50
+    max_exceeded: warning
+    fields:
+      entry:
+        name: Log entry
+        description: 'The event as ''Network: security event log'' files it: one item of the events list
+          on sensor.netsec_events.'
+        required: true
+        selector:
+          object: null
+      wait:
+        name: Seconds to wait
+        description: How long to give UniFi's own alert before stepping in. 15 when left out.
+        required: false
+        default: 15
+        selector:
+          number:
+            min: 0
+            max: 120
+            mode: box
+            unit_of_measurement: s
+      test:
+        name: Test only
+        description: Report what would happen without raising the alert.
+        required: false
+        default: false
+        selector:
+          boolean: null
+    sequence:
+    - alias: Read the event
+      variables:
+        kind: '{{ (entry.get(''k'') or '''') if entry is mapping else '''' }}'
+        score: '{{ (entry.get(''sc'') | int(0)) if entry is mapping else 0 }}'
+        key: '{% if entry is mapping and entry.get(''k'') == ''honeypot'' %}{% set m = ((entry.get(''mac'')
+          or '''') | lower) or (entry.get(''lip'') or '''') %}{{ (''hp~'' ~ m)[:31] if m else '''' }}{%
+          elif entry is mapping %}{% set a = entry.get(''lip'') or '''' %}{% set b = entry.get(''rip'')
+          or '''' %}{{ ([a, b] | sort | join(''~''))[:31] if (a and b) else '''' }}{% endif %}'
+        at: '{{ (as_timestamp(entry.get(''t''), 0) | int(0)) if entry is mapping else 0 }}'
+        when: '{{ (at | timestamp_custom(''%H:%M'', true) | regex_replace(''^0'', '''')) if (at > 0 and
+          (as_timestamp(now()) - at) > 600) else '''' }}'
+      # key names the event the same way the alert automations write it: for a threat the two
+      # addresses in alphabetical order, so the direction of the traffic does not matter; for a
+      # honeypot hit hp~ and the device's MAC. at is the event's time in Unix seconds. when is its
+      # clock time, filled in only when it is more than ten minutes old.
+    - alias: Only a threat or honeypot hit with known details can raise an alert
+      condition: template
+      value_template: '{{ kind in [''threat'', ''blocked'', ''honeypot''] and entry.get(''lvl'') != ''unknown''
+        }}'
+      # The event is a script field, so a template is the only way to test it.
+    - alias: Do nothing while the alert automation for this kind of event is switched off
+      condition: or
+      conditions:
+      - condition: and
+        conditions:
+        - condition: template
+          value_template: '{{ kind == ''honeypot'' }}'
+        - condition: state
+          entity_id: automation.network_unifi_honeypot_alert
+          state: 'on'
+      - condition: and
+        conditions:
+        - condition: template
+          value_template: '{{ kind != ''honeypot'' }}'
+        - condition: state
+          entity_id: automation.network_unifi_threat_alert
+          state: 'on'
+    - alias: Give UniFi's own alert time to arrive
+      delay:
+        seconds: '{{ wait | default(15) | int(15) }}'
+    - alias: Did the alert automation already deal with this event?
+      variables:
+        handled: '{% set ns = namespace(hit=false) %}{% for tok in states(''input_text.netsec_alerts_handled'').split(''
+          '') %}{% set parts = tok.split(''|'') %}{% if key != '''' and (parts | length) >= 2 and parts[1]
+          == key and ((parts[0] | int(0)) - at) | abs < 120 %}{% set ns.hit = true %}{% endif %}{% endfor
+          %}{{ ns.hit }}'
+        result: '{{ {''handled'': handled, ''alert_raised'': (not handled) and not (test | default(false)
+          | bool(false)), ''test'': test | default(false) | bool(false), ''kind'': kind, ''score'': score,
+          ''key'': key, ''at'': at, ''when'': when} }}'
+      # The record holds the last five events the alert automations saw, each as time|key|u (from
+      # UniFi) or f (raised by this script). If the record cannot be read, the event counts as not
+      # handled and the alert is raised.
+    - alias: Stop if UniFi's own alert already covered it
+      if:
+      - condition: template
+        value_template: '{{ handled }}'
+      then:
+      - stop: UniFi's own alert already covered this event.
+        response_variable: result
+    - alias: Stop here on a test run
+      if:
+      - condition: template
+        value_template: '{{ test | default(false) | bool(false) }}'
+      then:
+      - stop: 'Test only: the alert would have been raised.'
+        response_variable: result
+    - alias: Raise the alert through its own automation
+      choose:
+      - alias: A honeypot hit
+        conditions:
+        - condition: template
+          value_template: '{{ kind == ''honeypot'' }}'
+        sequence:
+        - alias: 'Raise the alert through ''Network: UniFi honeypot alert'''
+          event: netsec_honeypot_alert
+          event_data:
+            device: '{{ entry.get(''dev'') or '''' }}'
+            mac: '{{ entry.get(''mac'') or '''' }}'
+            ip: '{{ entry.get(''lip'') or '''' }}'
+            key: '{{ key }}'
+            at: '{{ at }}'
+            when: '{{ when }}'
+            summary: A honeypot hit that UniFi reported to the security log but not to the alert.
+      default:
+      - alias: 'Raise the alert through ''Network: UniFi threat alert'''
+        event: netsec_threat_alert
+        event_data:
+          score: '{{ score }}'
+          key: '{{ key }}'
+          at: '{{ at }}'
+          signature: '{{ (entry.get(''sig'') or '''') ~ (('' (at '' ~ when ~ '', found late)'') if when
+            else '''') }}'
+          local: '{{ entry.get(''dev'') or '''' }}'
+          remote: '{{ entry.get(''rname'') or entry.get(''rip'') or '''' }}'
+          direction: '{{ entry.get(''dir'') or '''' }}'
+          action: '{{ entry.get(''act'') or '''' }}'
+          risk: '{{ entry.get(''risk'') or ''unknown'' }}'
+          summary: A network intrusion alert that UniFi reported to the security log but not to the alert.
+      # Each alert automation listens for its event and applies its usual rules. A honeypot alert that
+      # is still inside its ten-minute cooldown ignores the event, as it would ignore a second report
+      # from UniFi.
+    - stop: Alert raised.
+      response_variable: result
+
+automation:
+  - id: network_unifi_threat_alert
+    alias: 'Network: UniFi threat alert'
+    description: 'UniFi calls this webhook when Intrusion Prevention logs a Threat Detected event. What
+      happens depends on the event''s severity score, 0 to 10: 0 to 3 nothing; 4 to 6 the ''low'' response;
+      7 to 8 ''medium''; 9 ''high''; 10 ''urgent''. The response itself is the script ''Network: alert response''
+      (script.netsec_alert_response), which is yours to change: out of the box it puts up a Home Assistant
+      notification for high and urgent and writes a logbook line for low and medium. Low and medium are
+      skipped while the two-minute ''Network alert cooldown'' timer runs, so a burst of routine probes does
+      not repeat; high and urgent always show and also start the timer. Safety net: UniFi sometimes reports
+      a threat to the event log without calling this webhook. The script ''Network: raise a missed threat
+      alert'' then fires the event netsec_threat_alert and this automation responds to it by the same rules.
+      Every event handled here is noted in input_text.netsec_alerts_handled so the same threat is never
+      shown twice. A threat whose details had to be recovered from the gateway''s own log has a level name
+      instead of a score, read as Low 2, Medium 5, High 7, Very High 9. Disable this automation to silence
+      threat alerts.'
+    triggers:
+    - trigger: webhook
+      webhook_id: !secret netsec_webhook_threat
+      allowed_methods:
+      - POST
+      local_only: true
+      # Called by the UniFi alarm that reports threats (docs/UNIFI.md). Local network only.
+    - trigger: event
+      event_type: netsec_threat_alert
+      id: fallback
+      # Fired by the script 'Network: raise a missed threat alert' when a threat reached the security
+      # log but UniFi never called the webhook above.
+    conditions: []
+    actions:
+    - alias: Note the event and respond, side by side
+      parallel:
+      - alias: Note which event this was, so the safety net does not alert a second time
+        sequence:
+        - alias: Work out the event's addresses and time
+          variables:
+            seen: '{% if trigger is defined and trigger.platform == ''event'' %}{% set d = trigger.event.data
+              %}{{ {''key'': d.get(''key'') or '''', ''at'': d.get(''at'') | int(0), ''by'': ''f''} }}{%
+              else %}{% set j = trigger.json if (trigger is defined and trigger.json is defined and trigger.json
+              is mapping) else {} %}{% set p = j.get(''parameters'') or {} %}{% set a = p.get(''src'') or
+              '''' %}{% set b = p.get(''dst'') or '''' %}{{ {''key'': (([a, b] | sort | join(''~''))[:31])
+              if (a and b and j.get(''severity'') is not none) else '''', ''at'': (as_timestamp(p.get(''UNIFIutcTime''),
+              none) or as_timestamp(now())) | int(0), ''by'': ''u''} }}{% endif %}'
+          # key is the two addresses in alphabetical order, the same way the safety-net script writes
+          # it. A webhook that arrived without a severity is not noted, so the safety net still steps
+          # in for it.
+        - alias: Add it to the record of handled alerts
+          if:
+          - condition: template
+            value_template: '{{ seen.key != '''' }}'
+          then:
+          - action: input_text.set_value
+            target:
+              entity_id: input_text.netsec_alerts_handled
+            data:
+              value: '{% set old = states(''input_text.netsec_alerts_handled'').split('' '') | select(''match'',
+                ''^[0-9]+[|]'') | list %}{{ ([seen.at ~ ''|'' ~ seen.key ~ ''|'' ~ seen.by] + old)[:5] |
+                join('' '') }}'
+            continue_on_error: true
+          # The record keeps the five newest events, each as time|addresses|u (reported by UniFi) or f
+          # (raised by the safety net). seen is a variable, so the test has to be a template.
+      - choose:
+        - conditions:
+          - condition: template
+            value_template: '{{ alert.score >= 10 }}'
+          sequence:
+          - action: timer.start
+            target:
+              entity_id: timer.netsec_alert_cooldown
+            continue_on_error: true
+          - action: script.netsec_alert_response
+            data:
+              kind: threat
+              tier: urgent
+              title: 'URGENT: Severity 10 network threat'
+              message: '{{ alert.signature if alert.signature else alert.summary }}. Device: {{ alert.local
+                }}.{% if alert.remote %} Other end: {{ alert.remote }}.{% endif %}{% if alert.direction
+                %} Direction: {{ alert.direction }}.{% endif %}{% if alert.action %} Traffic was {{ alert.action
+                }}.{% endif %} Severity score {{ alert.score }}, flow risk {{ alert.risk }}.'
+              score: '{{ alert.score }}'
+            continue_on_error: true
+          alias: 'Severity 10: urgent response'
+        - conditions:
+          - condition: template
+            value_template: '{{ alert.score == 9 }}'
+          sequence:
+          - action: timer.start
+            target:
+              entity_id: timer.netsec_alert_cooldown
+            continue_on_error: true
+          - action: script.netsec_alert_response
+            data:
+              kind: threat
+              tier: high
+              title: Severity 9 network threat
+              message: '{{ alert.signature if alert.signature else alert.summary }}. Device: {{ alert.local
+                }}.{% if alert.remote %} Other end: {{ alert.remote }}.{% endif %}{% if alert.direction
+                %} Direction: {{ alert.direction }}.{% endif %}{% if alert.action %} Traffic was {{ alert.action
+                }}.{% endif %} Severity score {{ alert.score }}, flow risk {{ alert.risk }}.'
+              score: '{{ alert.score }}'
+            continue_on_error: true
+          alias: 'Severity 9: high response'
+        - conditions:
+          - condition: template
+            value_template: '{{ alert.score >= 7 }}'
+          - condition: state
+            entity_id: timer.netsec_alert_cooldown
+            state: idle
+          sequence:
+          - action: timer.start
+            target:
+              entity_id: timer.netsec_alert_cooldown
+            continue_on_error: true
+          - action: script.netsec_alert_response
+            data:
+              kind: threat
+              tier: medium
+              title: Network threat, severity {{ alert.score }}
+              message: '{{ alert.signature if alert.signature else alert.summary }}. Device: {{ alert.local
+                }}.{% if alert.remote %} Other end: {{ alert.remote }}.{% endif %}{% if alert.direction
+                %} Direction: {{ alert.direction }}.{% endif %}{% if alert.action %} Traffic was {{ alert.action
+                }}.{% endif %} Severity score {{ alert.score }}, flow risk {{ alert.risk }}.'
+              score: '{{ alert.score }}'
+            continue_on_error: true
+          alias: 'Severity 7 to 8: medium response (skipped during cooldown)'
+        - conditions:
+          - condition: template
+            value_template: '{{ alert.score >= 4 }}'
+          - condition: state
+            entity_id: timer.netsec_alert_cooldown
+            state: idle
+          sequence:
+          - action: timer.start
+            target:
+              entity_id: timer.netsec_alert_cooldown
+            continue_on_error: true
+          - action: script.netsec_alert_response
+            data:
+              kind: threat
+              tier: low
+              title: Network threat, severity {{ alert.score }}
+              message: '{{ alert.signature if alert.signature else alert.summary }}. Device: {{ alert.local
+                }}.{% if alert.remote %} Other end: {{ alert.remote }}.{% endif %}{% if alert.direction
+                %} Direction: {{ alert.direction }}.{% endif %}{% if alert.action %} Traffic was {{ alert.action
+                }}.{% endif %} Severity score {{ alert.score }}, flow risk {{ alert.risk }}.'
+              score: '{{ alert.score }}'
+            continue_on_error: true
+          alias: 'Severity 4 to 6: low response (skipped during cooldown)'
+        alias: Pick the response for the score
+        # Score 0 to 3, or a 4 to 8 while the cooldown timer runs, matches no branch and nothing
+        # happens. The score lives in a variable, so the comparisons have to be templates.
+      # The note-keeping runs beside the response, not before it, so an error in it can never delay or
+      # stop an alert.
+    variables:
+      alert: '{% set e = trigger.event.data if (trigger is defined and trigger.platform == ''event'' and
+        trigger.event is defined) else none %}{% if e is not none %}{{ {''event'': ''Threat Detected'',
+        ''score'': e.get(''score'') | int(0), ''risk'': (e.get(''risk'') or ''unknown'') | lower, ''direction'':
+        (e.get(''direction'') or '''') | lower, ''local'': e.get(''local'') or ''a device on your network'',
+        ''remote'': e.get(''remote'') or '''', ''signature'': e.get(''signature'') or '''', ''action'':
+        e.get(''action'') or '''', ''summary'': e.get(''summary'') or ''The gateway logged an intrusion
+        alert.''} }}{% else %}{% set j = trigger.json if (trigger is defined and trigger.json is defined
+        and trigger.json is mapping) else {} %}{% set p = j.get(''parameters'') or {} %}{% set direction
+        = (p.get(''UNIFIdirection'') or '''') | lower %}{% set risk = (p.get(''UNIFIrisk'') or ''unknown'')
+        | lower %}{% set score = j.get(''severity'') | int(0) %}{% set event = j.get(''name'') or '''' %}{%
+        set sig = p.get(''UNIFIipsSignature'') or '''' %}{% set src = p.get(''UNIFIsrcClientHostname'')
+        or p.get(''UNIFIsrcClientAlias'') or '''' %}{% set dst = p.get(''UNIFIdstClientHostname'') or p.get(''UNIFIdstClientAlias'')
+        or '''' %}{% set local = (dst or src) if direction == ''incoming'' else (src or dst) %}{% set remote
+        = (p.get(''UNIFIsrcDomain'') or p.get(''src'') or '''') if direction == ''incoming'' else (p.get(''UNIFIdstDomain'')
+        or p.get(''dst'') or '''') %}{{ {''event'': event, ''score'': score, ''risk'': risk, ''direction'':
+        direction, ''local'': local or ''a device on your network'', ''remote'': remote, ''signature'':
+        sig, ''action'': p.get(''act'') or '''', ''summary'': j.get(''message'') or ''The gateway logged
+        an intrusion alert.''} }}{% endif %}'
+    mode: parallel
+    max: 5
+    max_exceeded: warning
+    trace:
+      stored_traces: 10
+  - id: network_unifi_honeypot_alert
+    alias: 'Network: UniFi honeypot alert'
+    description: 'UniFi calls this webhook when a device on the network tries to connect to the honeypot,
+      a decoy address that nothing legitimate uses. A hit means something inside the network is scanning
+      it. The response is the script ''Network: alert response'' with the tier ''high''. It only alerts;
+      nothing is blocked. A scanning device repeats the alert at most every ten minutes, and that pause
+      is per device: a second device that touches the honeypot inside the same ten minutes raises its own
+      alert. This is separate from ''Network: UniFi threat alert'' so that automation''s cooldown can never
+      swallow a honeypot hit. Safety net: if a honeypot hit reaches the event log (from UniFi, or found
+      by the five-minute check of the gateway''s own log) and UniFi never called this webhook, the script
+      ''Network: raise a missed threat alert'' fires the event netsec_honeypot_alert and this automation
+      responds to it the same way. A hit found more than ten minutes late says in its message when it happened.
+      Each hit handled is noted in input_text.netsec_alerts_handled so it is never shown twice.'
+    triggers:
+    - trigger: webhook
+      webhook_id: !secret netsec_webhook_honeypot
+      allowed_methods:
+      - POST
+      local_only: true
+      # Called by the UniFi alarm that reports honeypot hits (docs/UNIFI.md). Local network only.
+    - trigger: event
+      event_type: netsec_honeypot_alert
+      id: fallback
+      # Fired by the script 'Network: raise a missed threat alert' when a honeypot hit reached the
+      # security log but UniFi never called the webhook above. A hit from a device that already raised
+      # an alert within ten minutes is ignored, like a second report from UniFi.
+    conditions: []
+    actions:
+    - alias: 'The same device already raised an alert within ten minutes: stop here'
+      if:
+      - condition: template
+        value_template: '{% if trigger is defined and trigger.platform == ''event'' %}{% set d = trigger.event.data
+          %}{% set key = d.get(''key'') or '''' %}{% set at = d.get(''at'') | int(0) %}{% else %}{% set
+          j = trigger.json if (trigger is defined and trigger.json is defined and trigger.json is mapping)
+          else {} %}{% set p = j.get(''parameters'') or {} %}{% set m = ((p.get(''UNIFIclientMac'') or '''')
+          | lower) or (p.get(''UNIFIclientIp'') or p.get(''src'') or '''') %}{% set key = (''hp~'' ~ m)[:31]
+          if m else '''' %}{% set at = (as_timestamp(p.get(''UNIFIutcTime''), none) or as_timestamp(now()))
+          | int(0) %}{% endif %}{% set ns = namespace(hit=false) %}{% for tok in states(''input_text.netsec_alerts_handled'').split(''
+          '') %}{% set parts = tok.split(''|'') %}{% if key != '''' and (parts | length) >= 2 and parts[1]
+          == key and (((parts[0] | int(0)) - at) | abs) < 600 %}{% set ns.hit = true %}{% endif %}{% endfor
+          %}{{ ns.hit }}'
+      then:
+      - stop: This device already raised a honeypot alert within ten minutes.
+      # The pause is per device. It reads the record of handled alerts
+      # (input_text.netsec_alerts_handled): if it holds this device (hp~ and its MAC, or its address
+      # when the MAC is unknown) with a time less than ten minutes from this hit, nothing more is
+      # shown. A different device, or a hit with no device named, goes ahead. The whole test is one
+      # template on purpose: if it ever fails, Home Assistant reads that as 'no', and the alert goes
+      # ahead.
+    - alias: A test event stops here, before anything is shown
+      if:
+      - condition: template
+        value_template: '{{ alert.get(''test'', false) | bool(false) }}'
+      then:
+      - stop: 'Test event: nothing was shown.'
+      # Only the event netsec_honeypot_alert can carry test, and only when someone fires it by hand
+      # with test: true. A webhook from UniFi never does. If this check ever fails, the alert goes
+      # ahead.
+    - alias: Note the hit and raise the alert, side by side
+      parallel:
+      - alias: Note that this device was handled
+        sequence:
+        - alias: Note that this hit was handled, so the safety net does not alert a second time
+          action: input_text.set_value
+          target:
+            entity_id: input_text.netsec_alerts_handled
+          data:
+            value: '{% if trigger is defined and trigger.platform == ''event'' %}{% set d = trigger.event.data
+              %}{% set key = d.get(''key'') or '''' %}{% set at = d.get(''at'') | int(0) %}{% set by = ''f''
+              %}{% else %}{% set j = trigger.json if (trigger is defined and trigger.json is defined and
+              trigger.json is mapping) else {} %}{% set p = j.get(''parameters'') or {} %}{% set m = ((p.get(''UNIFIclientMac'')
+              or '''') | lower) or (p.get(''UNIFIclientIp'') or p.get(''src'') or '''') %}{% set key = (''hp~''
+              ~ m)[:31] if m else '''' %}{% set at = (as_timestamp(p.get(''UNIFIutcTime''), none) or as_timestamp(now()))
+              | int(0) %}{% set by = ''u'' %}{% endif %}{% set old = states(''input_text.netsec_alerts_handled'').split(''
+              '') | select(''match'', ''^[0-9]+[|]'') | list %}{{ (([at ~ ''|'' ~ key ~ ''|'' ~ by] if key
+              else []) + old)[:5] | join('' '') }}'
+          continue_on_error: true
+          # Adds time|hp~MAC|u (reported by UniFi) or f (raised by the safety net) to the record of
+          # the five newest handled events. This is what the ten-minute pause above and the safety net
+          # read. It runs beside the response, not before it, so a problem here can only
+          # cost the pause, never the alert.
+      - alias: Respond
+        sequence:
+        - action: script.netsec_alert_response
+          data:
+            kind: honeypot
+            tier: high
+            title: 'URGENT: Honeypot touched'
+            message: '{{ alert.device }} tried to connect to the honeypot, a decoy address that nothing
+              should use. Something on that device is scanning your network.{% if alert.mac %} MAC address
+              {{ alert.mac }}.{% endif %}{% if alert.ip %} IP address {{ alert.ip }}.{% endif %}{% if alert.get(''when'')
+              %} This happened at {{ alert.get(''when'') }} and was found late, in the gateway''s own log.{%
+              endif %}'
+          continue_on_error: true
+      # Two branches that do not depend on each other: an error in the note-keeping cannot delay or
+      # stop the alert.
+    variables:
+      alert: '{% set e = trigger.event.data if (trigger is defined and trigger.platform == ''event'' and
+        trigger.event is defined) else none %}{% if e is not none %}{{ {''event'': ''Honeypot Triggered'',
+        ''device'': e.get(''device'') or ''An unidentified device'', ''mac'': e.get(''mac'') or '''', ''ip'':
+        e.get(''ip'') or '''', ''summary'': e.get(''summary'') or ''The honeypot was triggered.'', ''when'':
+        e.get(''when'') or '''', ''test'': e.get(''test'', false) | bool(false)} }}{% else %}{% set j =
+        trigger.json if (trigger is defined and trigger.json is defined and trigger.json is mapping) else
+        {} %}{% set p = j.get(''parameters'') or {} %}{% set name = p.get(''UNIFIclientHostname'') or p.get(''UNIFIclientAlias'')
+        or '''' %}{{ {''event'': j.get(''name'') or '''', ''device'': name or ''An unidentified device'',
+        ''mac'': p.get(''UNIFIclientMac'') or '''', ''ip'': p.get(''UNIFIclientIp'') or p.get(''src'') or
+        '''', ''summary'': j.get(''message'') or ''The honeypot was triggered.''} }}{% endif %}'
+    mode: parallel
+    max_exceeded: warning
+    max: 10
+    trace:
+      stored_traces: 10
+  - id: network_security_event_log
+    alias: 'Network: security event log'
+    description: 'Keeps the history behind the Defender and Flow tabs. It never notifies or speaks itself.
+      UniFi posts every Threat Detected and Honeypot Triggered event to this webhook, and each failed Home
+      Assistant login is picked up from its built-in notification. Every event is added to the list on sensor.netsec_events
+      (newest first, last 40 kept) and counted on the three total sensors. Those sensors live in MQTT, so
+      this automation also republishes their definitions when Home Assistant starts. Up to 100 events can
+      wait in line, and one that does not fit is written to the Home Assistant log instead of being dropped
+      without a word. A test device is recognised by its address or MAC only (the ''testers'' variable),
+      never by its host name, which any device can give itself. Alerting is handled separately by ''Network:
+      UniFi threat alert'' and ''Network: UniFi honeypot alert''. A trigger that arrives with no details
+      is looked up in the gateway''s own log through sensor.network_security_lookup (netsec_lookup.py);
+      if nothing is found it is filed with the level ''unknown'', never as low. Each new event is also handed
+      to the script ''Network: raise a missed threat alert'', which makes the alert automation respond when
+      UniFi reported the event here but never called that automation. Every five minutes ''Network: check
+      the gateway''s log for missed events'' compares the gateway''s own log with this list and sends anything
+      missing as the event netsec_log_event, so a threat or honeypot hit that UniFi reported to nobody is
+      still filed, counted and alerted.'
+    triggers:
+    - trigger: webhook
+      webhook_id: !secret netsec_webhook_log
+      allowed_methods:
+      - POST
+      local_only: true
+      id: unifi
+      # Called by the UniFi alarm that reports every security event (docs/UNIFI.md). Local network
+      # only.
+    - trigger: persistent_notification
+      update_type:
+      - added
+      - updated
+      notification_id: http-login
+      id: ha_login
+      # Home Assistant raises this notification on every failed login.
+    - trigger: homeassistant
+      event: start
+      id: start
+    - trigger: event
+      event_type: netsec_log_event
+      id: recovered
+      # Fired by 'Network: check the gateway's log for missed events' for an event that is in the
+      # gateway's own log but was never filed here. The event carries the entry ready-made, in the
+      # same shape as the items of the list.
+    conditions: []
+    actions:
+    - choose:
+      - conditions:
+        - condition: trigger
+          id: start
+        sequence:
+        - action: mqtt.publish
+          data:
+            topic: homeassistant/sensor/netsec/events/config
+            retain: true
+            qos: 1
+            payload: '{"name": "Events", "unique_id": "netsec_events", "default_entity_id": "sensor.netsec_events",
+              "state_topic": "netsec/events/state", "device_class": "timestamp", "json_attributes_topic":
+              "netsec/events/attributes", "icon": "mdi:shield-alert-outline", "device": {"identifiers":
+              ["netsec"], "name": "Network Security", "manufacturer": "Home Assistant", "model": "UniFi
+              security event log"}}'
+        - action: mqtt.publish
+          data:
+            topic: homeassistant/sensor/netsec/threats_total/config
+            retain: true
+            qos: 1
+            payload: '{"name": "Threat alerts", "unique_id": "netsec_threats_total", "default_entity_id":
+              "sensor.netsec_threats_total", "state_topic": "netsec/threats_total/state", "state_class":
+              "total_increasing", "unit_of_measurement": "alerts", "icon": "mdi:shield-alert", "device":
+              {"identifiers": ["netsec"], "name": "Network Security"}}'
+        - action: mqtt.publish
+          data:
+            topic: homeassistant/sensor/netsec/honeypot_total/config
+            retain: true
+            qos: 1
+            payload: '{"name": "Honeypot hits", "unique_id": "netsec_honeypot_total", "default_entity_id":
+              "sensor.netsec_honeypot_total", "state_topic": "netsec/honeypot_total/state", "state_class":
+              "total_increasing", "unit_of_measurement": "hits", "icon": "mdi:beehive-outline", "device":
+              {"identifiers": ["netsec"], "name": "Network Security"}}'
+        - action: mqtt.publish
+          data:
+            topic: homeassistant/sensor/netsec/logins_total/config
+            retain: true
+            qos: 1
+            payload: '{"name": "Home Assistant login failures", "unique_id": "netsec_logins_total", "default_entity_id":
+              "sensor.netsec_logins_total", "state_topic": "netsec/logins_total/state", "state_class": "total_increasing",
+              "unit_of_measurement": "failures", "icon": "mdi:account-lock", "device": {"identifiers": ["netsec"],
+              "name": "Network Security"}}'
+        alias: On Home Assistant start, republish the four sensor definitions
+      default:
+      - alias: 'A trigger with no details: ask the gateway what it was'
+        if:
+        - condition: template
+          value_template: '{{ bare }}'
+        then:
+        - delay:
+            seconds: 6
+          alias: Give the gateway a moment to write the event to its log
+        - action: homeassistant.update_entity
+          target:
+            entity_id: sensor.network_security_lookup
+          continue_on_error: true
+          alias: Run the lookup now (netsec_lookup.py)
+        # UniFi sometimes sends only the text that its automation was triggered, with no event
+        # attached. The lookup sensor reads the gateway's own log and its traffic log. 'bare' is a
+        # variable, so the test has to be a template.
+      - alias: Use the gateway's details when the trigger carried none
+        variables:
+          entry: '{% if not bare %}{{ entry }}{% else %}{% set old = state_attr(''sensor.netsec_events'',
+            ''events'') or [] %}{% set cands = lookup_events if lookup_events is defined else (state_attr(''sensor.network_security_lookup'',
+            ''events'') or []) %}{% set max_age = lookup_max_age if lookup_max_age is defined else 1800
+            %}{% set ns = namespace(pick=none, known=0) %}{% for c in cands %}{% set ct = as_timestamp(c.get(''t''),
+            0) %}{% if (as_timestamp(now()) - ct) < max_age %}{% set dup = namespace(v=false) %}{% for o
+            in old %}{% if o.get(''k'') == c.get(''k'') and (o.get(''rip'') or '''') == (c.get(''rip'')
+            or '''') and ((o.get(''mac'') or '''') == (c.get(''mac'') or '''') or c.get(''k'') != ''honeypot'')
+            and ((as_timestamp(o.get(''t''), 0) - ct) | abs) < 180 %}{% set dup.v = true %}{% endif %}{%
+            endfor %}{% if dup.v %}{% set ns.known = ns.known + 1 %}{% elif ns.pick is none %}{% set ns.pick
+            = c %}{% endif %}{% endif %}{% endfor %}{% if ns.pick is not none %}{% set p = ns.pick %}{{
+            dict(p, tester=(testers.get(p.get(''lip'')) or testers.get(p.get(''rip'')) or testers.get((p.get(''mac'')
+            or '''') | lower) or '''')) }}{% elif ns.known > 0 %}{{ {} }}{% else %}{{ dict(entry, lvl=''unknown'',
+            sig=''UniFi sent an alert with no details. See the UniFi log.'') }}{% endif %}{% endif %}'
+        # Picks the newest event in the gateway's log (last 30 minutes) that is not in the list yet.
+        # If every recent event is already listed, the trigger was a repeat and nothing is added. If
+        # the gateway has nothing, the entry is kept with the level 'unknown' so the card says the
+        # details are missing instead of calling it low.
+      - variables:
+          old: '{{ state_attr(''sensor.netsec_events'', ''events'') or [] }}'
+          is_new: '{{ entry.get(''t'') is not none and (old | selectattr(''t'', ''eq'', entry.get(''t''))
+            | selectattr(''sig'', ''eq'', entry.get(''sig'')) | selectattr(''rip'', ''eq'', entry.get(''rip''))
+            | list | count == 0) }}'
+          events: '{{ (([entry] + old) | sort(attribute=''t'', reverse=true) | list)[:40] if is_new else
+            old }}'
+          tot: '{{ ''honeypot'' if entry.get(''k'') == ''honeypot'' else (''logins'' if entry.get(''k'')
+            == ''login'' else ''threats'') }}'
+        alias: Read the current list and work out the new one
+      - if:
+        - condition: template
+          value_template: '{{ is_new }}'
+        then:
+        - action: mqtt.publish
+          data:
+            topic: netsec/events/attributes
+            retain: true
+            qos: 1
+            payload: '{{ {''events'': events} | to_json }}'
+          alias: Store the updated list
+        - action: mqtt.publish
+          data:
+            topic: netsec/events/state
+            retain: true
+            qos: 1
+            payload: '{{ events[0].t }}'
+          alias: Set the sensor to the time of the newest event
+        - alias: Add one to the matching total, unless a known tester caused it
+          if:
+          - condition: template
+            value_template: '{{ not entry.get(''tester'') }}'
+          then:
+          - action: mqtt.publish
+            data:
+              topic: netsec/{{ tot }}_total/state
+              retain: true
+              qos: 1
+              payload: '{{ states(''sensor.netsec_'' ~ tot ~ ''_total'') | int(0) + 1 }}'
+            alias: Add one to the matching total
+        - delay:
+            milliseconds: 700
+          alias: Let the sensors update before the next queued event runs
+        - alias: Wait until the list on the sensor shows this event
+          wait_template: '{{ (state_attr(''sensor.netsec_events'', ''events'') or []) | map(attribute=''t'')
+            | list == events | map(attribute=''t'') | list }}'
+          timeout:
+            seconds: 4
+          continue_on_timeout: true
+          # The list and the totals live in MQTT and come back to Home Assistant a moment after they
+          # are published. The short pause above is normally enough. When the broker is slow this
+          # waits up to four more seconds, so the next event in the queue never starts from an old
+          # list and overwrites this one. It passes at once when the sensor already shows the list.
+        - alias: Start the safety net for the alert
+          action: script.turn_on
+          target:
+            entity_id: script.netsec_threat_fallback
+          data:
+            variables:
+              entry: '{{ entry }}'
+          continue_on_error: true
+          # Hands the new event to the script 'Network: raise a missed threat alert' and moves on
+          # without waiting. The script waits 15 seconds and makes 'Network: UniFi threat alert'
+          # respond only if UniFi never called that automation for this event. It ignores logins,
+          # honeypot hits and events with no details. Kept as the last step so a problem here can
+          # never stop an event from being filed.
+        alias: Skip an event that is already in the list
+    variables:
+      # EDIT (optional): names for addresses UniFi reports without one, for example your server.
+      #   known_hosts:
+      #     192.168.1.10: homeserver
+      known_hosts: {}
+      # EDIT (optional): your own test device, by address and by MAC in lower case.
+      # Its events are drawn green and never counted.
+      #   testers:
+      #     192.168.1.50: Test box
+      #     '00:00:5e:00:53:01': Test box
+      testers: {}
+      entry: '{% set plat = trigger.platform if trigger is defined else '''' %}{% if plat == ''webhook''
+        %}{% set j = trigger.json if (trigger.json is defined and trigger.json is mapping) else {} %}{%
+        set p = j.get(''parameters'') or {} %}{% set name = j.get(''name'') or ''Security event'' %}{% set
+        nl = name | lower %}{% set kind = ''honeypot'' if ''honeypot'' in nl else (''blocked'' if ''blocked''
+        in nl else ''threat'') %}{% set dir = (p.get(''UNIFIdirection'') or '''') | lower %}{% set incoming
+        = dir == ''incoming'' %}{% set score = j.get(''severity'') | int(0) %}{% set risk = (p.get(''UNIFIrisk'')
+        or '''') | lower %}{% set ts = (p.get(''UNIFIutcTime'') | as_datetime(none)) or utcnow() %}{% if
+        kind == ''honeypot'' %}{% set lip = p.get(''UNIFIclientIp'') or '''' %}{% set dev = p.get(''UNIFIclientHostname'')
+        or p.get(''UNIFIclientAlias'') or p.get(''UNIFIclientMac'') or '''' %}{% set rip = '''' %}{% set
+        rname = '''' %}{% set cc = '''' %}{% else %}{% set lip = (p.get(''dst'') if incoming else p.get(''src''))
+        or '''' %}{% set dev = ((p.get(''UNIFIdstClientHostname'') or p.get(''UNIFIdstClientAlias'')) if
+        incoming else (p.get(''UNIFIsrcClientHostname'') or p.get(''UNIFIsrcClientAlias''))) or '''' %}{%
+        set rip = (p.get(''src'') if incoming else p.get(''dst'')) or '''' %}{% set rname = (p.get(''UNIFIsrcDomain'')
+        if incoming else p.get(''UNIFIdstDomain'')) or '''' %}{% set cc = (p.get(''UNIFIsrcRegion'') if
+        incoming else p.get(''UNIFIdstRegion'')) or p.get(''UNIFIsrcRegion'') or p.get(''UNIFIdstRegion'')
+        or '''' %}{% endif %}{% set tester = testers.get(lip) or testers.get(rip) or testers.get((p.get(''UNIFIclientMac'')
+        or '''') | lower) or '''' %}{% set lvl = ''honeypot'' if kind == ''honeypot'' else (''very high''
+        if (score > 7 or risk in [''high'', ''critical'', ''very high'', ''very_high'', ''very-high'', ''concerning''])
+        else (''high'' if score == 7 else (''medium'' if score >= 4 else ''low''))) %}{{ {''t'': ts.strftime(''%Y-%m-%dT%H:%M:%S+00:00''),
+        ''k'': kind, ''lvl'': lvl, ''sig'': (p.get(''UNIFIipsSignature'') or j.get(''message'') or name)[:110],
+        ''pol'': p.get(''UNIFIpolicyName'') or '''', ''dev'': dev or known_hosts.get(lip) or lip or ''Unknown
+        device'', ''lip'': lip, ''mac'': p.get(''UNIFIclientMac'') or '''', ''rip'': rip, ''rname'': rname[:60],
+        ''cc'': cc, ''dir'': dir, ''port'': (([p.get(''spt'') | int(0), p.get(''dpt'') | int(0)] | reject(''eq'',
+        0) | list | min | string) if (p.get(''spt'') | int(0) or p.get(''dpt'') | int(0)) else ''''), ''proto'':
+        p.get(''proto'') or '''', ''act'': p.get(''act'') or '''', ''sc'': score, ''sp'': p.get(''spt'')
+        or '''', ''dp'': p.get(''dpt'') or '''', ''risk'': risk, ''by'': p.get(''UNIFItotalBytes'') or '''',
+        ''pk'': p.get(''UNIFItotalPackets'') or '''', ''sid'': p.get(''UNIFIipsSignatureId'') or '''', ''tester'':
+        tester} }}{% elif plat == ''persistent_notification'' %}{% set msg = trigger.notification.message
+        | default('''') %}{% set ips = msg | regex_findall(''\(([0-9a-fA-F:.]+)\)'') %}{{ {''t'': utcnow().strftime(''%Y-%m-%dT%H:%M:%S+00:00''),
+        ''k'': ''login'', ''lvl'': ''login'', ''sig'': ''Home Assistant login failed'', ''pol'': '''', ''dev'':
+        ''Home Assistant'', ''lip'': '''', ''mac'': '''', ''rip'': ips[0] if ips else '''', ''rname'': '''',
+        ''cc'': '''', ''dir'': ''incoming'', ''port'': '''', ''proto'': '''', ''act'': '''', ''sc'': 0,
+        ''tester'': ((testers.get(ips[0]) if ips else '''') or '''')} }}{% elif plat == ''event'' %}{% set
+        p = trigger.event.data.get(''entry'') if (trigger.event is defined and trigger.event.data is mapping)
+        else none %}{% if p is mapping and p.get(''t'') %}{{ dict(p, tester=(testers.get(p.get(''lip''))
+        or testers.get(p.get(''rip'')) or testers.get((p.get(''mac'') or '''') | lower) or '''')) }}{% else
+        %}{{ {} }}{% endif %}{% else %}{{ {} }}{% endif %}'
+      bare: '{% set plat = trigger.platform if trigger is defined else '''' %}{% set j = trigger.json if
+        (plat == ''webhook'' and trigger.json is defined and trigger.json is mapping) else {} %}{{ plat
+        == ''webhook'' and not (j.get(''parameters'') or j.get(''name'')) }}'
+    mode: queued
+    max: 100
+    max_exceeded: warning
+    trace:
+      stored_traces: 20
+  - id: network_security_log_check
+    alias: 'Network: check the gateway''s log for missed events'
+    description: 'UniFi tells Home Assistant about a threat or a honeypot hit by calling webhooks, and now
+      and then it does not: a call can come without details, or not at all. Every five minutes this automation
+      reads the gateway''s own security log for the last six hours (sensor.network_security_lookup, netsec_lookup.py)
+      and compares it with the list on sensor.netsec_events. An event the list does not have is sent to
+      ''Network: security event log'' as the event netsec_log_event; that automation files and counts it
+      and starts the safety net that raises the alert. An event counts as already listed when the list has
+      one of the same kind and address at the same second, or with the same address within three minutes.
+      Each list entry can cover only one event, so two hits from one address are told apart. A new event
+      is left alone for two minutes so UniFi''s own report can arrive first, and for up to six minutes while
+      the gateway has not written its details yet. At most ten are sent per run; the rest follow five minutes
+      later. If the gateway''s log cannot be read for about fifteen minutes, a notice appears in Home Assistant''s
+      notifications and goes away by itself when the check works again. The check compares the newest 60
+      events; when the gateway has more than that in six hours, or lists one that cannot be read, a second
+      notice says so. This automation never alerts by itself and changes nothing on the gateway.'
+    triggers:
+    - trigger: time_pattern
+      minutes: /5
+      # Every five minutes. A run that finds nothing costs one small request to the gateway.
+    conditions: []
+    actions:
+    - alias: Read the gateway's own log again
+      action: homeassistant.update_entity
+      target:
+        entity_id: sensor.network_security_lookup
+      continue_on_error: true
+      # Runs netsec_lookup.py and waits for it. If the request fails the sensor reads unknown and has
+      # no events, so nothing is filed by mistake.
+    - alias: Say so if the check itself has stopped working
+      choose:
+      - alias: 'Not readable for about fifteen minutes: put up a notice'
+        conditions:
+        - condition: state
+          entity_id: sensor.network_security_lookup
+          state:
+          - unknown
+          - unavailable
+          for:
+            minutes: 14
+        sequence:
+        - action: persistent_notification.create
+          data:
+            notification_id: netsec_log_check
+            title: Security log check is not working
+            message: '{% set s = states.sensor.network_security_lookup %}Home Assistant has not been able
+              to read the gateway''s security log since {{ (as_timestamp(s.last_changed) | timestamp_custom(''%H:%M
+              on %d %b'', true) | regex_replace(''^0'', '''')) if s else ''an unknown time'' }}. Until
+              it works again, a threat or honeypot hit that UniFi does not report by itself would go unnoticed.
+              The check runs every five minutes and this notice goes away by itself when it succeeds. Likely
+              causes: the gateway cannot be reached from Home Assistant, its API key (unifi_api_key in secrets.yaml)
+              no longer works, or the gateway shows another certificate than the one Home Assistant remembers
+              (this happens after the gateway is reset, and when its certificate is renewed; accept the
+              new one with: python3 /config/netsec_flows.py --trust-gateway (see docs/TROUBLESHOOTING.md)).'
+      - alias: 'Readable: take the notice away'
+        conditions:
+        - condition: not
+          conditions:
+          - condition: state
+            entity_id: sensor.network_security_lookup
+            state:
+            - unknown
+            - unavailable
+        sequence:
+        - action: persistent_notification.dismiss
+          data:
+            notification_id: netsec_log_check
+      # Three failed runs in a row put the notice up on the fourth. A single failed run does nothing,
+      # so one slow answer from the gateway is not reported.
+    - alias: Say so when the gateway logged more events than the check can compare
+      choose:
+      - alias: 'More than the check sees, or some it cannot read: put up a notice'
+        conditions:
+        - condition: or
+          conditions:
+          - condition: numeric_state
+            entity_id: sensor.network_security_lookup
+            attribute: more
+            above: 0
+          - condition: numeric_state
+            entity_id: sensor.network_security_lookup
+            attribute: skipped
+            above: 0
+        sequence:
+        - action: persistent_notification.create
+          data:
+            notification_id: netsec_log_check_more
+            title: Security log check cannot see every event
+            message: '{% set m = state_attr(''sensor.network_security_lookup'', ''more'') | int(0) %}{%
+              set s = state_attr(''sensor.network_security_lookup'', ''skipped'') | int(0) %}The gateway
+              logged more security events in the last six hours than this check compares{% if m %}: {{ m
+              }} beyond the newest 60{% endif %}{% if s %}{{ '', and '' if m else '': '' }}{{ s }} that
+              could not be read{% endif %}. If UniFi did not report one of those by itself, it is missing
+              from the list on the Defender tab and raised no alert. The gateway''s own log
+              (UniFi, System Log, Security) has them all. This notice goes away by itself when the count
+              is back to zero.'
+      default:
+      - action: persistent_notification.dismiss
+        data:
+          notification_id: netsec_log_check_more
+      # netsec_lookup.py reports how many events lie beyond the newest 60 it compares (more) and how
+      # many it could not read at all (skipped). Either one means the comparison below is incomplete,
+      # and that is said instead of passing for a clean check. The conditions read the sensor's
+      # attributes natively; while the sensor is unreadable they are false and the other notice covers
+      # it.
+    - alias: Work out which events were never filed
+      variables:
+        missed: '{% set old = log_events if log_events is defined else (state_attr(''sensor.netsec_events'',
+          ''events'') or []) %}{% set cands = (lookup_events if lookup_events is defined else (state_attr(''sensor.network_security_lookup'',
+          ''events'') or [])) | selectattr(''t'', ''defined'') | sort(attribute=''t'') | list %}{% set max_age
+          = check_max_age if check_max_age is defined else 21600 %}{% set nowts = as_timestamp(now()) %}{%
+          set ns = namespace(used=[], left=[], out=[]) %}{% for tol, loose in [(3, false), (3, true), (181,
+          false)] %}{% set todo = cands if loop.first else ns.left %}{% set ns.left = [] %}{% for c in todo
+          %}{% set ct = as_timestamp(c.get(''t''), 0) %}{% if ct > 0 and (nowts - ct) < max_age %}{% set
+          hp = c.get(''k'') == ''honeypot'' %}{% set b = ((c.get(''mac'') or '''') | lower) if hp else (c.get(''rip'')
+          or '''') %}{% set m = namespace(i=-1, d=tol) %}{% for o in old %}{% if loop.index0 not in ns.used
+          and o.get(''k'') != ''login'' and (o.get(''k'') == ''honeypot'') == hp %}{% set a = ((o.get(''mac'')
+          or '''') | lower) if hp else (o.get(''rip'') or '''') %}{% if (a == b and b != '''') or (loose
+          and (a == '''' or b == '''')) %}{% set d = (as_timestamp(o.get(''t''), 0) - ct) | abs %}{% if
+          d < m.d %}{% set m.i = loop.index0 %}{% set m.d = d %}{% endif %}{% endif %}{% endif %}{% endfor
+          %}{% if m.i >= 0 %}{% set ns.used = ns.used + [m.i] %}{% else %}{% set ns.left = ns.left + [c]
+          %}{% endif %}{% endif %}{% endfor %}{% endfor %}{% for c in ns.left %}{% set age = nowts - as_timestamp(c.get(''t''),
+          0) %}{% set dup = old | selectattr(''t'', ''eq'', c.get(''t'')) | selectattr(''sig'', ''eq'',
+          c.get(''sig'')) | selectattr(''rip'', ''eq'', c.get(''rip'')) | list | count %}{% if age > 120
+          and (c.get(''k'') == ''honeypot'' or c.get(''sid'') or age > 360) and dup == 0 %}{% set ns.out
+          = ns.out + [c] %}{% endif %}{% endfor %}{{ ns.out }}'
+      # Three passes pair the gateway's events with the list's entries, nearest in time first: same
+      # address at the same second, then no address known at the same second, then same address within
+      # three minutes. A honeypot hit is paired by the device's MAC instead of an address, and logins
+      # are left out. What stays unpaired was never filed. It is sent on once it is two minutes old
+      # and has its details (signature id), or is six minutes old without them, and only if the list
+      # has no entry with exactly the same time, signature and address. The names log_events,
+      # lookup_events and check_max_age exist only so the template can be tested with sample data.
+    - alias: Send each missed event to the security log, oldest first
+      repeat:
+        for_each: '{{ missed[:10] }}'
+        sequence:
+        - event: netsec_log_event
+          event_data:
+            entry: '{{ repeat.item }}'
+      # 'Network: security event log' takes them one at a time through its own queue, so the list is
+      # never written by two things at once.
+    mode: single
+    max_exceeded: silent
+    trace:
+      stored_traces: 24
